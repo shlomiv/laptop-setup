@@ -43,7 +43,18 @@ Same structure as `vscode://file/...` — just swap the scheme.
 1. First run auto-bootstraps: launches claude interactively to create an indexed session
 2. Subsequent runs: overwrites that session's .jsonl with truncated content from the target
 3. Runs `claude --continue` which picks up the overwritten content
-4. On exit, restores the bootstrap session for next use
+4. On exit (including errors, terminal closure, SIGINT, and SIGTERM), restores the bootstrap session for next use
+
+If an interrupted older launch left the bootstrap transcript missing but its
+`.bootstrap` backup intact, the next launch restores that backup automatically.
+
+## Tests
+
+Tests use a temporary HOME and a mock `claude`; no real sessions or API calls are touched.
+
+```bash
+python3 -m unittest discover -s tests -p 'test_claude_at.py' -v
+```
 
 ## Rebuild the app
 

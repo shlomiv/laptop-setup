@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Fork a saved Codex conversation at a journaled prompt or completed result.
+
+Usage: codex-at /absolute/path/to/rollout.jsonl:LINE
+       codex-at 'codex-at://file/absolute/path/to/rollout.jsonl:LINE'
+
+A prompt line forks BEFORE its turn; a final-answer line forks THROUGH its
+completed turn. The original rollout is never edited. --dry-run resolves the
+point without forking; --fork-only creates the branch without opening the TUI.
+"""
+
+import argparse
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+FALLBACK_CODEX = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
+LINE_RE = re.compile(r"^(.*\.jsonl):(\d+)$")
+
+
+class CodexAtError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Point:
+    path: Path
+    line: int
+    thread_id: str
+    turn_id: str
+    selector: str
+    cwd: str
+
+
+def parse_target(raw: str, home: Path) -> tuple[Path, int]:
+    if raw.startswith(("codex-at:", "vscode:")):
+        url = urlsplit(raw)
+        if url.scheme not in ("codex-at", "vscode") or url.netloc != "file":
+            raise CodexAtError("Expected a codex-at://file/... or vscode://file/... link")
+        raw = unquote(url.path)
+    match = LINE_RE.fullmatch(raw)
+    if not match:
+        raise CodexAtError("Expected an absolute Codex rollout path followed by :LINE")
+    path = Path(match.group(1)).expanduser().resolve(strict=True)
+    if not path.is_file() or not path.is_relative_to(home / "sessions") and not path.is_relative_to(home / "archived_sessions"):
+        raise CodexAtError("Only rollouts under the active Codex home are allowed")
+    if not path.name.startswith("rollout-"):
+        raise CodexAtError("Expected a Codex rollout JSONL file")
+    line = int(match.group(2))
+    if line < 1:
+        raise CodexAtError("Line number must be positive")
+    return path, line
+
+
+def resolve_point(raw: str, home: Path) -> Point:
+    path, line_number = parse_target(raw, home.resolve())
+    session_id = None
+    cwd = None
+    selected = None
+    active_turn = None
+    completed = set()
+    for number, line in enumerate(path.open(encoding="utf-8", errors="replace"), 1):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            if number == line_number:
+                raise CodexAtError("The selected rollout line is invalid JSON")
+            continue
+        payload = item.get("payload") or {}
+        if item.get("type") == "session_meta":
+            session_id = payload.get("session_id") or payload.get("id")
+            cwd = payload.get("cwd")
+        elif item.get("type") == "turn_context":
+            active_turn = payload.get("turn_id") or active_turn
+            cwd = payload.get("cwd") or cwd
+        elif item.get("type") == "event_msg":
+            if payload.get("type") == "task_started":
+                active_turn = payload.get("turn_id") or active_turn
+            elif payload.get("type") == "task_complete":
+                if payload.get("turn_id"):
+                    completed.add(payload["turn_id"])
+        if number == line_number:
+            if item.get("type") != "response_item" or payload.get("type") != "message":
+                raise CodexAtError("Choose a Codex user prompt or completed final-answer line")
+            role = payload.get("role")
+            if role == "user":
+                selector = "beforeTurnId"
+            elif role == "assistant" and payload.get("phase") == "final_answer" and payload.get("status") == "completed":
+                selector = "lastTurnId"
+            else:
+                raise CodexAtError("Choose a user prompt or completed final answer, not an intermediate message")
+            retained = (item.get("metadata") or {}).get("retained_source") or {}
+            turn_id = (retained.get("id") or {}).get("turn_id") or active_turn
+            if not turn_id:
+                raise CodexAtError("Could not identify the selected Codex turn")
+            selected = (turn_id, selector, cwd)
+    if selected is None:
+        raise CodexAtError("Line is outside the rollout")
+    cwd = selected[2]
+    if not session_id or not cwd:
+        raise CodexAtError("Session ID or working directory missing from rollout")
+    try:
+        uuid.UUID(session_id)
+        uuid.UUID(selected[0])
+    except (ValueError, TypeError) as exc:
+        raise CodexAtError("Invalid session or turn ID in rollout") from exc
+    if selected[1] == "lastTurnId" and selected[0] not in completed:
+        raise CodexAtError("This answer's turn has not completed; choose a completed result")
+    if not Path(cwd).is_dir():
+        raise CodexAtError(f"Original working directory is unavailable: {cwd}")
+    return Point(path, line_number, session_id, selected[0], selected[1], cwd)
+
+
+class CodexRPC:
+    """One short-lived JSONL connection to the supported Codex app-server."""
+
+    def __init__(self, binary: Path, timeout: float = 30.0):
+        self.process = subprocess.Popen([str(binary), "app-server", "--stdio"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL)
+        self.timeout = timeout
+        self.buffer = b""
+        self.next_id = 0
+
+    def __enter__(self):
+        self.request("initialize", {
+            "clientInfo": {"name": "codex-at", "title": "Codex At", "version": "1.0.0"},
+            "capabilities": {"experimentalApi": True},
+        })
+        self.send({"method": "initialized", "params": {}})
+        return self
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            self.process.terminate()
+        try:
+            self.process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+    def send(self, message):
+        try:
+            self.process.stdin.write(json.dumps(message).encode() + b"\n")
+            self.process.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            raise CodexAtError("Codex app-server disconnected") from exc
+
+    def request(self, method, params):
+        self.next_id += 1
+        request_id = self.next_id
+        self.send({"method": method, "id": request_id, "params": params})
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            if b"\n" in self.buffer:
+                raw, self.buffer = self.buffer.split(b"\n", 1)
+                try:
+                    message = json.loads(raw)
+                except ValueError:
+                    continue
+                if message.get("id") == request_id:
+                    if "error" in message:
+                        raise CodexAtError(f"Codex {method} failed: {message['error']}")
+                    return message.get("result") or {}
+                continue
+            ready, _, _ = select.select([self.process.stdout], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                break
+            chunk = os.read(self.process.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            self.buffer += chunk
+        raise CodexAtError(f"Timed out waiting for Codex {method}")
+
+
+def find_codex() -> Path:
+    candidate = os.environ.get("CODEX_AT_CODEX_BIN") or shutil.which("codex") or str(FALLBACK_CODEX)
+    path = Path(candidate).expanduser()
+    if not path.is_file():
+        raise CodexAtError("Codex CLI not found. Install it or set CODEX_AT_CODEX_BIN.")
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", help="Rollout path:line or codex-at://file/...:line")
+    parser.add_argument("--dry-run", action="store_true", help="Resolve the turn without creating a fork")
+    parser.add_argument("--fork-only", action="store_true", help="Fork without starting interactive Codex")
+    args = parser.parse_args()
+    if args.dry_run and args.fork_only:
+        parser.error("--dry-run and --fork-only are mutually exclusive")
+    try:
+        home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+        point = resolve_point(args.target, home)
+        if args.dry_run:
+            print(json.dumps({"threadId": point.thread_id, point.selector: point.turn_id,
+                              "cwd": point.cwd, "line": point.line, "source": str(point.path)}))
+            return 0
+        binary = find_codex()
+        with CodexRPC(binary) as rpc:
+            result = rpc.request("thread/fork", {"threadId": point.thread_id,
+                                                  point.selector: point.turn_id,
+                                                  "excludeTurns": True})
+        new_id = (result.get("thread") or {}).get("id")
+        if not new_id:
+            raise CodexAtError("Codex did not return a forked thread ID")
+        print(f"Forked {point.thread_id} at line {point.line} → {new_id}", flush=True)
+        if args.fork_only:
+            print(f"Continue with: {binary} resume -C {point.cwd} {new_id}")
+            return 0
+        os.execv(str(binary), [str(binary), "resume", "-C", point.cwd, new_id])
+    except (CodexAtError, OSError) as exc:
+        print(f"codex-at: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,9 +1,6 @@
-<article id="md-body" class="markdown-body" contenteditable="true">
-ffffAAafff
 ---
-
-name: logseq-graph-index-v3 description: > Layered semantic recovery indexer for the Logseq knowledge graph. Transforms a flat daily journal page into structured entity pages with block-level cross-references and claims. Multi-phase: inventory, route, enrich links, synthesize claims. Runs after logseq-journal-v3. trigger: > Activate when the user asks to index, process, or connect journal entries into the graph. Trigger phrases include: index logseq v3, index today, run indexer v3, graph index v3, process journal v3, connect today's notes v3, semantic index, enrich the graph, run the layered indexer. Do NOT activate for: writing journal entries (use logseq-journal-v3), checking todos.
-
+name: logseq-graph-index-v3
+description: Layered semantic recovery indexer for Logseq journal pages. Use whenever the user asks to index, process, or connect journal entries into the graph. Routes activity to entity pages, builds meeting records and claims, and resolves every GitHub pull request through its code-change description before linking all explicitly implemented work items.
 ---
 
 # Logseq Graph Indexer v3 — Layered Semantic Recovery
@@ -677,6 +674,24 @@ curl -s -X POST "$LOGSEQ_API_URL/api" \
 ```
 
 The journal day page will still exist (Logseq keeps journal pages) but will be empty — all content now lives on entity pages with backlinks via `[[Jun 8th, 2026]]` day headings.
+
+#### Post-route landing assertion (MANDATORY — catches the truncated-UUID trap)
+
+Immediately after routing, VERIFY each day-heading you created/moved actually landed on the intended entity page — not on a silently-created junk page (Gotcha #11). This is a cheap read-back that prevents an entire day's activity from being orphaned.
+
+For each `[[Day]]` heading you just created under a `## Activity` section:
+
+```python
+blk = api("logseq.Editor.getBlock", [day_heading_uuid, {"includeChildren": False}])
+landed_page = blk.get("page", {})   # resolve the page name this block actually belongs to
+# landed page name MUST equal the intended entity page (e.g. "Customer/MongoDB"),
+# and MUST NOT be a bare hex/UUID string.
+```
+
+- If the landed page name is the intended entity page → OK.
+- If it is a bare hex string (e.g. `6a2b5918`) → you hit the trap: the `parent` you passed to `insertBlock`/`moveBlock` was a truncated (or unresolved) UUID. Re-read the target section's FULL UUID from `getPageBlocksTree` on the real page, `moveBlock(day_heading, full_section_uuid, {children: true})` to relocate it (UUIDs preserved), then `deletePage` the junk page. See Phase 10's UUID-named-junk-page repair.
+
+Do this before Phase 2. It costs one `getBlock` per day-heading and turns a silent, whole-day data-loss bug into an immediate, self-healing check.
 
 ### Phase 2: Page Materialization (MANDATORY)
 
@@ -1493,11 +1508,36 @@ If a duplicate pair already exists in the graph, pick the better-named/more-comp
 
 ### Phase 7: Issue Linking
 
-**Goal:** For each activity entry moved to an entity page, search DevRev for a related issue. If a match is found, append the issue link. If none found, append `#no-issue`.
+**Goal:** Resolve a related DevRev issue for **every block** — activities, TODOs, claims, and meeting one-liners. **Everything is a derivative of an activity**, so resolve the issue once at the source activity and let derivatives inherit it. If a block relates to an issue, that link must surface; only if resolution genuinely finds nothing does the block get `#no-issue`.
+
+**Resolution order per block (stop at first hit):**
+
+1. **Pull request / code-change description (authoritative for PR references).** Detect every GitHub pull request reference, including a full GitHub PR URL, `PR #<number>`, `PR-<number>`, or `pull request <number>`. Before applying any other resolution tier, find the matching code-change record by its external URL; when only a PR number is given, resolve the repository from block context or the linked source, then search code changes by repository and PR number. Read the code-change description – not its title – because one PR may implement multiple work items. Extract **every explicitly listed implemented DevRev work item**, verify each against its work record, and link all verified aliases or display IDs on the referring block. Do not infer one work item from the PR title, branch, or nearest search result.
+   - Exclude anything described as **evaluated but not completed**, deferred, related-only, planned, or otherwise outside the PR's implemented scope.
+   - A PR reference is a multi-work-item exception: all directly implemented items belong on its journal activity, TODO, claim, or meeting one-liner.
+   - If no code-change record can be found after matching the repository and PR number, keep the original PR reference intact and surface it for review. Do **not** apply `#no-issue`, `#issue-unresolved`, or any absence marker.
+2. **Inline-ID (authoritative for non-PR work-item references).** If the block text contains a bare issue/alias ID matching `\b([A-Z]{2,}-\d+)\b` not already inside a markdown link, resolve it and link it. An author-typed ID always wins – never run discovery or apply `#no-issue` over an explicit ID.
+3. **Inherit from source activity.** For a derivative (TODO, claim, or meeting one-liner) without its own PR reference, follow its grounding block-ref `(((uuid)))` to the originating activity and inherit its verified work-item links.
+4. **Semantic discovery.** For blocks without a PR reference or explicit item, build a query from the block's salient noun phrases and search the issue namespace, then apply the strict match gate below.
+
+Run discovery on a derivative **in addition to inheritance** only when the derivative names something *more specific* than its parent (extra noun phrases or an inline ID). A PR reference always follows the code-change-description path first, even when the block also contains an item ID.
+
+#### Pull-request verification checklist
+
+Before considering PR resolution complete:
+
+1. Confirm the code-change record’s repository and external URL match the referenced PR number.
+2. Read the full description and distinguish **implemented** work items from evaluated, deferred, related, and uncompleted items.
+3. Fetch every selected work item to verify that it exists and obtain its preferred alias; use the alias when available, otherwise its display ID.
+4. Update the Logseq block once with links for every verified implemented item. Preserve the original PR URL and source attribution.
+5. Re-read the block and confirm it contains all selected links, none of the excluded item links, and neither `#no-issue` nor any unresolved marker.
+6. When the code-change record cannot be found, preserve the PR reference without an absence marker and report the missing mapping for review.
+
+**Manual entries are never exempt.** Any block authored by hand (manual journal entries, hand-written TODOs, notes not generated by the journaling pass) MUST go through the same resolution — including an indexed (semantic) issue lookup — exactly like generated activities. A block being manually written is not a reason to skip discovery or to default it to `#no-issue`. If it has no grounding ref to inherit from, apply the PR-description, inline-ID, and semantic-discovery tiers directly on it, following the same eligibility and stop rules above.
 
 #### Process
 
-1. **For each activity block** (not sub-blocks, not TODOs), extract the outcome description (the text after `HH:MM — `).
+1. **For each block in scope** (activity entries, TODOs, claims, meeting one-liners), determine its resolution text: for an activity, the outcome after `HH:MM — `; for a TODO or claim, its noun phrases via Phase 5's "Keyword extraction for activity matching" section; for a meeting one-liner, its title/summary.
 
 2. **Search DevRev** using HybridSearch with the outcome text + entity context (e.g., "MongoDB prereqs" or "live-pane hooks"). Filter to the relevant part if known:
 
@@ -1537,7 +1577,7 @@ If a duplicate pair already exists in the graph, pick the better-named/more-comp
 
 - `#no-issue` and issue links are **mutually exclusive** — never both
 
-1. **Skip if already tagged:** If block content already contains a DevRev issue/works link or `#no-issue`, do not re-process.
+1. **Skip if already tagged:** Do not skip a block that contains a pull-request reference until the code-change description has been inspected and its implemented-item links have been verified. For non-PR blocks, skip only when a verified work-item link or `#no-issue` is already present.
 
 ```
 # Example: updateBlock to append issue link using alias (FDE-14 → /issue/ path)
@@ -1561,7 +1601,7 @@ curl -s -X POST "$LOGSEQ_API_URL/api" \
 
 - Parse the results once, match multiple blocks against the same candidate pool in your own reasoning.
 
-- If no candidates from the pool pass the strict match criteria → `#no-issue` for those blocks.
+- Theme-batching is an optimization for dense same-workstream runs only. PR references are never handled by theme batching: each requires its own code-change lookup and description review. Before any non-PR block is tagged `#no-issue`, it MUST have been checked by all applicable resolution tiers – never tag `#no-issue` merely because a block fell outside a batch or wasn't processed.
 
 - If an entity page has diverse workstreams (e.g., 3 blocks about prereqs, 2 about Mana sync), use 2 searches — not 5.
 
@@ -1987,7 +2027,36 @@ print(result.stdout)
 
 ### Phase 10: Graph Hygiene — Hide Attribute Pages
 
-**Goal:** Detect pages that Logseq auto-created from **property keys**, **TODO markers**, and **property values** — and mark them with `exclude-from-graph-view:: true` so they don't clutter the graph view.
+**Goal:** Detect pages that Logseq auto-created from **property keys**, **TODO markers**, and **property values** — and mark them with `exclude-from-graph-view:: true` so they don't clutter the graph view. ALSO detect and repair **UUID-named junk pages** created by the truncated-UUID trap (Gotcha #11).
+
+#### UUID-named junk pages (MANDATORY detection + repair)
+
+A page whose NAME is a bare hex/UUID string (e.g. `6a2b5918`, `6a2b5916-e855-40c6-a891-200a50716328`) is ALWAYS a bug — it is never an intentional entity page. It is the signature of the truncated-UUID trap in Gotcha #11 or another unresolvable parent reference: a `moveBlock`/`insertBlock`/`appendBlockInPage` call was given a block UUID that did not resolve to an existing block as its `parent`, and Logseq silently created a page by that name — dumping routed activity/day-headings/entries there instead of the intended `## Activity` section.
+
+**Detect (run every pass):**
+
+```clojure
+[:find ?name
+ :where
+ [?p :block/name ?name]
+ [?p :block/journal? false]]
+```
+
+Flag any page whose name matches a bare-UUID pattern:
+- Full UUID: `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`
+- Truncated/hex prefix: `^[0-9a-f]{6,}$` (a name that is nothing but hex digits, 6+ long)
+
+Exclude legitimate namespaced pages (they contain `/`, e.g. `Customer/MongoDB`) and normal words — only bare hex strings qualify.
+
+**Repair (do NOT just hide these — the content must be rescued):**
+
+1. For each junk page, read its block tree. Its children are almost always day-heading subtrees (`[[Jul 1st, 2026]]`, etc.) that were meant for a real entity page's `## Activity`.
+2. Determine the intended target: the junk page name is the truncated prefix of a real section UUID. Match it against the `## Activity` (and `## TODOs`/`## Claims`) section UUIDs of your target entity pages — the junk name is a prefix of exactly one. (If ambiguous, inspect the day-heading entries' content to infer the entity: MongoDB entries → `Customer/MongoDB`, etc.)
+3. `moveBlock(day_heading_uuid, real_section_uuid, {children: true})` for each subtree — this preserves all UUIDs, so claims/refs/enrichment/meeting links stay intact.
+4. After the junk page is empty, `deletePage` it.
+5. Re-sort the target section's day headings ascending (Phase 3 procedure) so the rescued headings slot correctly among existing ones.
+
+**Prevention beats repair:** the real fix is Gotcha #11 — always pass full 36-char UUIDs (re-read from the API response, never the truncated display form) as parents. This detection is the safety net for when that slips.
 
 #### What is an "attribute page"?
 
@@ -2141,7 +2210,7 @@ Before any write operation:
 12. Phase 9: Claims (reconcile existing claims against new activity) — SKIP only if no activity relates to any existing claim
 13. Phase 10: Graph Hygiene (detect attribute placeholder pages, mark exclude-from-graph-view) — SKIP if <5 pages
 14. Phase 11: UUID Verification (MANDATORY — verify ALL (((uuid))) block references resolve correctly)
-15. Phase 11b: Reconciliation Audit (MANDATORY — catch stale SCHEDULED dates after updates + unenriched person/issue mentions in Phase-5 blocks)
+15. Phase 11b: Reconciliation Audit via INDEPENDENT verifier sub-agent (MANDATORY — fresh-context sub-agent reads today's blocks cold, reports violations by uuid; main agent applies fixes. Catches stale SCHEDULED dates, unenriched/bare mentions, template groundings, vague titles)
 16. Update `last_indexed::` on journal page (set to latest moved entry timestamp)
 17. Final report (only phases that did work)
 ```
@@ -2249,6 +2318,26 @@ def verify_refs_on_page(page_name):
 **Why this exists:** Phase 5 reconciliation and any hand-written TODO updates can leave two kinds of residue that the earlier phases don't re-check: (1) a todo that absorbed a same-day update but kept a STALE `SCHEDULED:` date (still shows overdue when the update pushed the checkpoint out), and (2) reconciliation/update sub-blocks where person names or DevRev issue/PR IDs were left as plain text instead of being wikilinked/linked (Phase 8 enrichment ran before, or skipped, these manually-written blocks). Both were observed in live runs (the `works.create` todo: left overdue after an update, with "Craig" and "PR #26" un-linked). This pass catches them.
 
 **Scope:** every open `TODO` on a page touched today, plus every sub-block written/modified during Phase 5 (absorbed-update notes, resolution narratives, follow-up context).
+
+#### Run this as an INDEPENDENT verifier sub-agent — not self-review (MANDATORY)
+
+The writing agent must NOT grade its own work here. An agent that just wrote `Because [emerged from X] —` three times, or left "Joe" bare, reads its own output as fine — self-review inherits the blind spot that produced the error. Every defect this pass exists to catch was, in practice, caught by a human reading the output *cold*. Reproduce that condition mechanically with a fresh-context sub-agent.
+
+Procedure:
+
+1. **Gather the audit target (main agent).** One Datalog query for all blocks modified today on touched pages (todos, their groundings/children, resolution/update sub-blocks, claims). Collect `{uuid, content}` for each. Write to a temp file (e.g. `/tmp/index_audit_targets.json`) so it's passed by reference, not retyped.
+
+2. **Spawn a `general-purpose` sub-agent (via the Agent tool).** Brief it: *"You are auditing Logseq blocks written today by another agent. You did NOT write them — read them cold and find every violation. Here are the blocks (uuid + content) and the rules. Output ONLY a JSON list `[{uuid, rule, violation, suggested_fix}]`. Do not fix anything; report."* Hand it the block list + the rule checklist below (Checks 1-4). It has its own context window — no investment in the output, so it sees what self-review misses.
+
+3. **Apply fixes (main agent).** For each reported violation, `updateBlock` the fix by uuid (the main agent does ALL writes — the verifier only reports, so block-refs are never reconstructed across the agent boundary). For ambiguous/high-stakes items (unclear next date, unclear which person a bare name maps to, genuine-vs-spurious convergence), surface to the user instead of auto-applying.
+
+4. **Re-verify once.** Re-spawn the verifier on the fixed set to confirm clean. Bounded at 1-2 total rounds — if violations remain after round 2, surface them to the user rather than looping.
+
+**Cost/gating:** this spends a sub-agent round-trip. Worth it on the daily full run. If a run reconciled zero todos and wrote no groundings/claims, the inline checks below are sufficient and you may skip spawning. The Checks below are BOTH the verifier's checklist AND a cheap inline pre-filter the main agent can run to decide whether spawning is warranted.
+
+---
+
+The rule checklist (used by the verifier sub-agent above; also runnable inline as a pre-filter):
 
 **Check 1 — Stale schedule after an update.** For each open todo that has an `Update:` (or other same-day reconciliation) sub-block, verify Step 2b actually ran:
 - If the todo has a `SCHEDULED:` date BEFORE today (overdue) AND it carries a same-day update sub-block → this is a red flag. Re-read the update: does it imply a later checkpoint (gated on another's work, a dependency, a co-timed follow-up)? If yes, the date should have been moved — fix it now (move to the implied checkpoint date; co-time to the related todo/event if applicable) and note the reschedule. Only leave it overdue if the update genuinely confirms it's still actionable now and on Shlomi.
@@ -2411,9 +2500,9 @@ Meeting pages created: 2
 
 - **Page materialization is MANDATORY.** Every page referenced in a wikilink MUST exist with proper `type::` and (for persons) `alias::` properties. A wikilink to a non-existent page is a dead link. Phase 1.5 ensures this — it creates person pages under `People/<Name>` or `Customer/<Account>/People/<Name>` with full properties. Entity pages also get `type::` and `identity::` set on their first block. **This is the #1 most common failure mode** — the agent skips page creation and only adds wikilinks to block content, leaving orphan links with no backing page, no alias resolution, and no properties.
 
-- **Issue linking is MANDATORY** on every activity block. Every entry ends with either a DevRev issue link OR `#no-issue` — never neither, never both.
+- **Issue linking is MANDATORY on every block** — activities, TODOs, claims, meeting one-liners, and manual entries alike. Every block ends with either verified DevRev issue links OR `#no-issue` — never both. The sole allowed "neither" case is a PR reference whose code-change record cannot be found: preserve the original PR reference without an absence marker and report the missing mapping for review. Any other bare block with no link and no tag is a Phase 7 failure.
 
-- Phase 7 uses HybridSearch to find related issues. Search with the entry's outcome text + entity page context. Narrow to the team's part if known from prior searches.
+- Resolution is activity-rooted: resolve at the source activity (PR code-change description → inline-ID → semantic discovery → strict gate), and derivatives without their own PR reference inherit through their grounding refs. Manual entries with no grounding ref follow the same PR-description, inline-ID, and semantic-discovery eligibility and stop rules. Discovery uses HybridSearch on the block's noun phrases + entity context; narrow to the team's part when known.
 
 ## Operational Gotchas (from live runs)
 
@@ -2436,5 +2525,10 @@ Meeting pages created: 2
 9. **Day heading format must match exactly:** `[[Jun 8th, 2026]]` — capitalized month, ordinal day (1st, 2nd, 3rd, 4th...31st), comma before year. Mismatch = duplicate day headings.
 
 10. **Block references `(((uuid)))` MUST use verified full UUIDs.** Never guess or construct a UUID from a partial prefix (e.g., seeing `6a2b3253` in a listing and fabricating the remaining 24 chars). A wrong UUID renders as empty/invisible in Logseq — the link appears broken with no preview text. Always obtain the full 36-character UUID from `getBlock` or `getPageBlocksTree` API responses before writing any `(((uuid)))` reference.
+
+11. **API `parent`/target arguments MUST use the FULL 36-char UUID — a truncated UUID SILENTLY CREATES A JUNK PAGE.** This is a broader, more dangerous form of #10 and applies to EVERY structural write: `moveBlock`, `insertBlock`, `appendBlockInPage` (and any call that takes a parent/target block UUID). If you pass a truncated prefix (e.g. `6a2b5918` instead of `6a2b5918-5d09-4f7e-b4fe-510b52a8d307`), Logseq does NOT error — it treats the string as a PAGE NAME, creates a new page literally named `6a2b5918`, and writes your block there. Your routed activity, day headings, and entries land on that junk page instead of the intended `## Activity` section, and nothing surfaces the mistake at write time.
+    - **Root cause of the trap:** `getPageBlocksTree` output and log dumps often DISPLAY UUIDs truncated to 8 chars for readability. Never copy the displayed short form into a subsequent API call. Re-read the full `uuid` field from the JSON response and use it verbatim.
+    - **Rule:** before any `moveBlock`/`insertBlock`/`appendBlockInPage`, confirm the parent argument is a full 36-char UUID (matches `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`) OR a legitimate logical page name (e.g. `Customer/MongoDB`, `Meeting/...`). A bare hex string that is neither is ALWAYS a bug.
+    - **Cheap guard (run after Phase 1 routing):** for each day-heading you created/moved, read it back with `getBlock` and confirm its `page` resolves to the intended entity page name — not to a bare-UUID page. If the parent page name is a hex string, you hit this bug: move the day-heading (with `{children: true}`, which preserves UUIDs) to the real `## Activity` section, then delete the junk page. See Phase 10 for detection.
 
 </article>

@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Open a Codex journal link in iTerm2, with a Terminal fallback."""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+
+COMMAND = "/Users/shlomi/bin/codex-at"
+APPLESCRIPT = r'''
+on run argv
+    set targetURL to item 1 of argv
+    set commandText to "/Users/shlomi/bin/codex-at " & quoted form of targetURL
+    with timeout of 8 seconds
+        tell application "iTerm2"
+            activate
+            set newWindow to (create window with default profile)
+            tell newWindow
+                tell current session
+                    write text commandText
+                end tell
+            end tell
+        end tell
+    end timeout
+end run
+'''
+
+
+def terminal_fallback(url):
+    # Opening an executable .command file needs no AppleScript automation grant.
+    folder = Path.home() / "Library" / "Caches" / "codex-at"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix="open-", suffix=".command", dir=folder)
+    with os.fdopen(fd, "w") as script:
+        script.write("#!/bin/bash\n")
+        script.write("trap 'rm -f -- \"$0\"' EXIT\n")
+        script.write(f"{shlex.quote(COMMAND)} {shlex.quote(url)}\n")
+    os.chmod(name, 0o700)
+    result = subprocess.run(["open", "-a", "Terminal", name], check=False)
+    if result.returncode:
+        Path(name).unlink(missing_ok=True)
+    return result.returncode
+
+
+def main():
+    if len(sys.argv) != 2 or not sys.argv[1].startswith("codex-at://file/"):
+        print("Usage: codex-at-open codex-at://file/absolute/rollout.jsonl:LINE", file=sys.stderr)
+        return 2
+    try:
+        result = subprocess.run(["osascript", "-", sys.argv[1]], input=APPLESCRIPT,
+                                text=True, capture_output=True, timeout=10)
+        if result.returncode == 0:
+            return 0
+        print(f"iTerm2 opener unavailable: {result.stderr.strip()}", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print("iTerm2 opener timed out; trying Terminal", file=sys.stderr)
+    return terminal_fallback(sys.argv[1])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

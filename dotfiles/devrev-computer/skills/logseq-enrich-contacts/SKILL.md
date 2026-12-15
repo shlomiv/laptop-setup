@@ -1,14 +1,15 @@
 ---
 name: logseq-enrich-contacts
 description: >
-  Enrich customer people pages in the Logseq knowledge graph with role, expertise, and
-  "reach for" context. Pulls from DevRev contact data + graph activity history to write
-  short, actionable identity descriptions that show on hover.
+  Enrich people pages in the Logseq knowledge graph — both customer contacts
+  (Customer/*/People/*) AND internal DevRev colleagues (People/*) — with role, expertise, and
+  "reach for" context. Pulls from DevRev contact/dev-user data + graph activity history to
+  write short, actionable identity descriptions that show on hover.
 trigger: >
   Activate when the user asks to enrich contacts, update people descriptions, refresh contact
   context, or fill in person page details. Trigger phrases include: enrich contacts, update
   contacts, who are these people, fill in people pages, refresh contact info, enrich people,
-  update identities, contact enrichment.
+  update identities, contact enrichment, enrich devusers, enrich colleagues, who is this person.
   Also activated automatically by logseq-graph-index-v3 during Phase 2 when new person pages
   are materialized.
   Do NOT activate for: creating new person pages (that's the indexer), looking up a single
@@ -17,7 +18,13 @@ trigger: >
 
 # Logseq Enrich Contacts
 
-Enrich `Customer/*/People/*` pages with actionable identity descriptions. The `identity::` property shows on hover in Logseq — it should answer: "Who is this? What's their role? Why would I reach them?"
+Enrich person pages with actionable identity descriptions. The `identity::` property shows on hover in Logseq — it should answer: "Who is this? What's their role? Why would I reach them?"
+
+**Two kinds of person page, both in scope:**
+- **Customer contacts** — `Customer/<Account>/People/<Name>` — external people at customer accounts. Data source: DevRev `rev_user` (rev users / customer contacts).
+- **Internal colleagues (devusers)** — `People/<Name>` — DevRev employees. Data source: DevRev `dev_user` (dev users / company staff).
+
+The process is the same; only the lookup namespace and the identity framing differ (see "Internal vs. customer framing" below).
 
 ## Connection
 
@@ -34,17 +41,26 @@ LOGSEQ_API_URL="http://localhost:12315"
 
 ## Target pages
 
-Query all person pages under `Customer/*/People/*`:
+Person pages are `type:: person`. Two shapes:
+- Customer contacts: name contains `/people/` (i.e. `customer/<acct>/people/<name>`).
+- Internal colleagues: name starts with `people/` (i.e. `People/<Name>`, no customer prefix).
+
+Query BOTH (any page whose name contains `people/` and is non-journal):
 
 ```
 [:find (pull ?p [:block/name :block/uuid])
  :where
  [?p :block/name ?n]
- [(clojure.string/includes? ?n "/people/")]
+ [(clojure.string/includes? ?n "people/")]
  [?p :block/journal? false]]
 ```
 
-If the user specifies a customer (e.g., "enrich contacts MongoDB"), filter to only that customer's people pages.
+Classify each result by name shape: starts with `people/` → internal (devuser); contains `customer/.../people/` → customer contact. Route to the matching lookup namespace in step 3.
+
+Scoping by request:
+- "enrich contacts MongoDB" → only `Customer/MongoDB/People/*`.
+- "enrich devusers" / "enrich colleagues" / "enrich the team" → only internal `People/*`.
+- "enrich contacts" / "enrich people" (unqualified) → BOTH, grouped by source for efficient lookups.
 
 ## Enrichment process
 
@@ -76,20 +92,28 @@ current_uuid = first_block['uuid']
 
 ### 3. Gather context from multiple sources
 
-#### Source A: DevRev contact data
+#### Source A: DevRev directory data — namespace depends on person type
 
-Search for the person in DevRev:
+**Customer contact** (`Customer/<Acct>/People/<Name>`) → search the **`rev_user`** namespace (rev users / external contacts):
 ```
 HybridSearch(query="<Full Name> <Customer>", namespace="rev_user")
 ```
 
-Then `FetchObjectContext` on the matched ID. Extract:
-- `tnt__job_title` — their actual title
+**Internal colleague / devuser** (`People/<Name>`) → search the **`dev_user`** namespace (DevRev employees):
+```
+HybridSearch(query="<Full Name> DevRev", namespace="dev_user")
+```
+
+Then `FetchObjectContext` on the matched ID. Extract whatever the record has:
+- `tnt__job_title` / job title — their actual title
 - `tnt__department` — their team/dept
 - `tnt__job_level` — seniority (Director, Manager, Senior IC, etc.)
 - `description` — LinkedIn-style bio (if present)
-- `tnt__city`, `tnt__state` — location (include if relevant for in-person meetings)
+- `tnt__city`, `tnt__state` — location (include if relevant for in-person meetings / timezone)
+- reporting line / manager, if available (especially useful for internal colleagues)
 - `tnt__linkedin_profile` — save for reference
+
+If no DevRev record is found (common for brand-new external people, or contractors), fall back to Source B/C (graph activity + meetings) and what the user told you. Don't fabricate a title — write what's known and mark unknowns "TBD".
 
 #### Source B: Graph activity context
 
@@ -138,6 +162,18 @@ identity:: Engineering contact at MongoDB    # Too generic — says nothing usef
 identity:: Person who works at MongoDB       # Useless
 identity:: Jonathan is a great guy           # Not actionable
 ```
+
+#### Internal vs. customer framing
+
+Same format, but the lens differs because *why Shlomi reaches them* differs.
+
+- **Customer contacts** (`Customer/*/People/*`, from `rev_user`): frame around the **deal/engagement** — their authority, what they own on the customer side, and what Shlomi needs *from* them. "Reach for:" leans on buy-in, approvals, requirements, blockers. Location/timezone matters for in-person/scheduling.
+  - e.g. `Security team lead at MongoDB. Controls admin access and security waivers. Reach for: access approvals, security policy exceptions, environment permissions.`
+- **Internal colleagues / devusers** (`People/*`, from `dev_user`): frame around **collaboration** — their team, their area of ownership at DevRev, and their reporting line (useful for escalation/routing). "Reach for:" leans on what they build/own, who they can unblock, what they're the go-to for internally.
+  - e.g. `Solutions Engineer at ExampleCo, Platform team. Reports to Alex Example. Reach for: deployment tooling, workflow automation, Python/SQL implementation.`
+  - Include **reports-to / team** for internal people when known — it's how Shlomi figures out escalation paths. Don't include it for customer contacts unless it bears on the engagement.
+
+When the same person could be read either way (e.g. a contractor, or a DevRev person embedded at a customer), frame by the role they play in Shlomi's interactions, and note both affiliations if relevant.
 
 ### 5. Write the update
 
@@ -194,10 +230,16 @@ When the user says "enrich contacts MongoDB":
 3. For pages needing enrichment (generic, stale, or new info available), run the full process.
 4. Report: "Enriched X contacts, skipped Y (already rich)."
 
-When the user says "enrich contacts" (no customer specified):
+When the user says "enrich devusers" / "enrich colleagues" / "enrich the team":
 
-1. Find ALL `Customer/*/People/*` pages.
-2. Same process, grouped by customer for efficient DevRev lookups.
+1. Find all internal `People/*` pages (name starts with `people/`, no customer prefix).
+2. Look each up in the `dev_user` namespace; frame internally (team, ownership, reports-to).
+3. Report the same way.
+
+When the user says "enrich contacts" / "enrich people" (no scope specified):
+
+1. Find ALL pages whose name contains `people/` — both `Customer/*/People/*` and internal `People/*`.
+2. Same process, classified by name shape and grouped by source (`rev_user` vs `dev_user`) for efficient lookups.
 
 ## Output
 

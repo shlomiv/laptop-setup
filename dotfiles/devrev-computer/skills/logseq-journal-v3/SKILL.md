@@ -2,7 +2,7 @@
 name: logseq-journal-v3
 description: >
   Write a flat daily journal page in Logseq. Gathers activity from all sources (Claude Code,
-  DMs, Granola meetings, Slack, DevRev objects) and writes timestamped entries grouped by
+  Codex, Computer sessions, DMs, Granola meetings, Slack, DevRev objects) and writes timestamped entries grouped by
   project to the journal day page. Does NOT route to entity pages — that's the indexer's job.
 trigger: >
   Activate when the user asks to journal, log, record, or note something to Logseq.
@@ -115,6 +115,7 @@ Page name: `"Jun 11th, 2026"` (ordinal suffix: 1st, 2nd, 3rd, 4th-20th, 21st, 22
 7. **Attribution markers** (source signal, no `#Computer` tag needed):
    - `⚡` at end of entry line — from DMs, Slack, meetings, DevRev objects
    - `[📄](vscode://...) [🦀](vclaude://...)` at end — from Claude Code sessions
+   - `[Codex prompt](vscode://...) [Codex result](vscode://...) [Codex reopen](codex-at://...)` — from Codex. Unfinished work has prompt and reopen links only; never claim completion.
    - `#manual-entry` — human-authored, no source fingerprint
 
    **Invariant:** every entry the skill *generates* carries a source fingerprint and one of the automated markers above. The skill NEVER writes a sourceless activity entry. Therefore, at end of run, EVERY activity block on the page must be *either* fingerprinted/marked (automated) *or* `#manual-entry` (human-authored). A block that is neither is NOT a manual entry — it is a skill error (a write that lost its marker). Surface it; never silently treat it as manual.
@@ -133,18 +134,6 @@ Page name: `"Jun 11th, 2026"` (ordinal suffix: 1st, 2nd, 3rd, 4th-20th, 21st, 22
 ### Customer page convention
 
 When work relates to a customer/account, use `[[Customer/<Name>]]` as the section heading.
-
-### Existing page references
-
-Use wikilinks to existing pages when relevant:
-- `[[Customer/MongoDB]]`, `[[Customer/PwC]]` — customer work
-- `[[SDA]]`, `[[sda-solution]]` — internal product
-- `[[Claude Code]]`, `[[claude-code]]` — agent/skill work
-- `[[Logseq]]`, `[[mcp-logseq]]` — knowledge graph
-- `[[iTerm2]]`, `[[tmux]]`, `[[Zsh]]`, `[[FZF]]` — terminal tools
-- `[[Karabiner-Elements]]`, `[[Amethyst]]` — system tools
-- `[[laptop-setup]]` — infra/dotfiles
-- `[[DevRev]]` — DevRev platform/product
 
 ## Incremental Mode (Multi-Run Support)
 
@@ -196,8 +185,10 @@ Every entry has a unique source identifier embedded in its links. These are the 
 | Source | Fingerprint fragment (unique substring) | Where in entry |
 |---|---|---|
 | Claude Code | `<session-uuid>.jsonl:<line>` | `[📄](vscode://file/.../<uuid>.jsonl:<LINE>)` |
+| Codex | `rollout-...jsonl:<user-line>` | `[Codex prompt](vscode://file/.../rollout-...jsonl:<LINE>)` |
 | Slack | `archives/<CHANNEL_ID>/p<TIMESTAMP>` | `[Slack](https://devrev.slack.com/archives/...)` |
 | Granola | `document_id=<UUID>` | `[notes](granola://...document_id=<UUID>...)` |
+| Computer session | `computer_session=<DM_SUFFIX>@<LOCAL_ISO_TIMESTAMP>` | `[Computer](https://app.devrev.ai/...chatId=<DM_SUFFIX>&computer_session=<DM_SUFFIX>@<LOCAL_ISO_TIMESTAMP>)` |
 | DMs | `chatId=<DON_SUFFIX>` | `[DM](https://app.devrev.ai/...chatId=...)` |
 | DevRev objects | DON ID (e.g., `issue/304209`) | `[ISS-xxx](url)` or DON |
 | Manual | None | Tagged `#manual-entry`, always new |
@@ -240,6 +231,10 @@ def extract_fingerprint(content):
     m = re.search(r'vscode://file/.+?/([0-9a-f-]+\.jsonl:\d+)', content)
     if m: return m.group(1)
     
+    # Codex prompt line is the fingerprint (before any result link).
+    m = re.search(r'(rollout-[^/)\s]+\.jsonl:\d+)', content)
+    if m: return m.group(1)
+
     # Slack permalink
     m = re.search(r'archives/[A-Z0-9]+/p\d+', content)
     if m: return m.group(0)
@@ -248,6 +243,13 @@ def extract_fingerprint(content):
     m = re.search(r'document_id=([0-9a-f-]{36})', content)
     if m: return f"document_id={m.group(1)}"
     
+    # Computer-session fingerprint. A long-lived Computer chat can have meaningful work on
+    # multiple days, so its timestamped session fingerprint must be checked before the generic
+    # DM chat ID. The `computer_session` query parameter is provenance metadata; `chatId`
+    # remains the working link to the conversation.
+    m = re.search(r'computer_session=([^&)]+)', content)
+    if m: return f"computer_session={m.group(1)}"
+
     # DM chat ID
     m = re.search(r'chatId=([^&)]+)', content)
     if m: return f"chatId={m.group(1)}"
@@ -256,7 +258,7 @@ def extract_fingerprint(content):
     m = re.search(r'(issue|works)/[A-Z]+-\d+', content)
     if m: return m.group(0)
     
-    return None  # No fingerprint — manual entry
+    return None  # No fingerprint; do not infer manual authorship here.
 ```
 
 ### Three-way decision
@@ -320,8 +322,10 @@ def update_last_journaled(page_name, timestamp_str, token):
 | Source | Full-day query | Delta query (when `last_journaled` exists) |
 |---|---|---|
 | Claude Code | Scanner with `today = '<TARGET_DATE>'` | Add filter: `if local_dt > last_journaled` after timestamp parse |
-| Slack | `from:<@ID> on:YYYY-MM-DD` + `to:<@ID>`, then expand every hit's thread via `SlackReadThread` (see §4) | `from:<@ID> after:YYYY-MM-DDTHH:MM` + `to:<@ID>`, then thread-expand hits |
+| Codex | `python3 scripts/scan_codex.py --date <TARGET_DATE>` from the skill directory | Add `--after '<last_journaled ISO timestamp with offset>'` |
+| Slack | `from:<@ID> on:YYYY-MM-DD` + `to:<@ID>`, then expand every hit's thread via `SlackReadThread` (see §5) | SAME `on:YYYY-MM-DD` queries (NOT `after:`), then DROP hits whose message `Time:`/`Message_ts` ≤ `last_journaled` client-side, then thread-expand survivors. ⚠️ Slack's `after:` modifier is DATE-granular — it ignores any `THH:MM` time component, so `after:YYYY-MM-DDTHH:MM` silently returns nothing useful and misses same-day post-watermark messages. NEVER use `after:<datetime>` for intra-day delta. |
 | Granola | `ListMeetings(custom_start=today)` → `GetMeetings` all | Same `ListMeetings` → Datalog UUID check → `GetMeetings` only new |
+| Computer sessions | Query agent-session DMs involving Shlomi where `created_date OR modified_date` falls on the target local day; retrieve every matching session's full discussion context | Query the same session set by the target day, then retain only discussion turns with a local timestamp after `last_journaled`; a session's `last_comment_date` may be null and must not be used as the retrieval filter |
 | DMs | `start_date=today, end_date=today` | Same query, filter results by `modified_date > last_journaled` |
 | DevRev SQL | `modified_date >= today` | `modified_date > TIMESTAMPTZ '<last_journaled>'` |
 
@@ -461,26 +465,53 @@ HH:MM — Outcome description [📄](vscode://file/Users/shlomi/.claude/projects
 
 **`?name=` parameter:** Must be **5-10 words** that describe what was accomplished in that segment. This shows as the iTerm2 window title when vclaude opens, so make it meaningful at a glance. Use `+` for spaces.
 
-Good examples:
-- `?name=Built+vclaude+protocol+handler+for+macOS+URL+scheme`
-- `?name=Fixed+session+bootstrap+and+history+file+interference`
-- `?name=Restyled+Mana+sequence+diagram+to+match+SDA+format`
-- `?name=Attempted+org-mode+migration+then+reverted+to+markdown`
-
-Bad examples (too short):
-- `?name=Fix+bug` ❌
-- `?name=New+script` ❌
-- `?name=Working` ❌
-
 Line numbers: `[📄]` points to the user message line. `[🦀]` points to the LAST assistant response before the next user message (the conclusion/result, not the first acknowledgment). This way vclaude opens at the point where the work was completed.
 
 **MANDATORY: Every Claude Code entry gets BOTH `[📄]` AND `[🦀]`.** This applies to parent entries AND sub-blocks equally. A sub-block is still a distinct user↔assistant exchange — it has its own user line and its own assistant response. Never write a Claude Code entry with only `[📄]` and no `[🦀]`. If the scanner gave you `HH:MM | L<N> | A<N>`, the entry MUST have both links using those exact line numbers.
 
-### 2. DM conversations
+### 1b. Codex sessions (MANDATORY)
+
+Run the bundled read-only scanner **every day**, even if Claude Code had no activity:
+
+```bash
+python3 scripts/scan_codex.py --date <TARGET_DATE>
+# Delta mode: use the exact page marker, with timezone offset.
+python3 scripts/scan_codex.py --date <TARGET_DATE> --after '<last_journaled ISO timestamp>'
+```
+
+Run from this skill directory. It reads active and archived `~/.codex/**/rollout-*.jsonl` sessions, selects timestamped human turns by **local message date**, and emits JSON lines containing project `cwd`, prompt, completed final response (if present), source file, exact line numbers, links and fingerprint. Ignore synthetic context/IDE events, simple lookups and prompts without a material outcome. Do not infer completion from a request: if `result_line` is null, only journal verifiable in-progress work or skip. Inspect the nearby session lines or changed file when the result is ambiguous. If the scanner fails, surface the coverage gap; zero turns is not proof of work.
+
+Group related turns by timestamp and intent, not solely by `cwd`; correlate with other sources. Every Codex block gets `[Codex prompt](<prompt_link>)`, plus `[Codex result](<result_link>)` when completed, using the scanner's `vscode://` links verbatim. Also add `[Codex reopen](<reopen_link>)` using the scanner's `codex-at://` URL – the registered local handler forks the conversation through the completed result, or before an unfinished prompt, without editing the original. Do not invent links or line numbers, or use Claude's `vclaude://` link. Keep the prompt link in each block: `rollout-...jsonl:<USER_LINE>` is its dedup fingerprint. If `codex-at` or its URL handler is unavailable, omit the reopen link and retain the source links. A Codex TODO only counts as done when the response or file change confirms completion.
+
+### 2. Computer sessions (MANDATORY)
+
+Computer work is a first-class journal source. A session can create a deck, revise a customer narrative, analyze a transcript, develop a retro, or produce other work that is absent from calendars and Slack. It is easy to miss because agent-session DMs commonly have a NULL `last_comment_date` and can be shared/multiplayer chats created by another participant.
+
+For every target day, query the available direct-message store for **agent sessions involving Shlomi** where either `created_date` **or** `modified_date` falls within the local-day window. Include both standard and multiplayer sessions; do not filter to chats created by Shlomi. Do not use `last_comment_date` as the retrieval filter.
+
+For every matching session:
+
+1. Fetch its full discussion context, including all participant turns and exact timestamps.
+2. Convert message timestamps to local time and isolate the turns from the target date. A long-lived session can contribute different activities on different days.
+3. Identify the concrete outcome: a decision, created or revised deliverable, investigation, customer/technical plan, or material follow-up. Merge it into the matching real-world intent already gathered from meetings, Slack, or coding sessions when appropriate.
+4. Use a standalone entry only when the Computer work is a distinct intent. Use the timestamp of the first target-day turn that begins that work.
+5. Create a session-day fingerprint: `computer_session=<DM_SUFFIX>@<LOCAL_ISO_TIMESTAMP>`. Include it in the Computer link query string alongside `chatId`, so a multi-day session can be deduplicated per day rather than being discarded after its first journal appearance.
+
+Do **not** journal:
+- Simple lookups that produced no decision, deliverable, commitment, or new work.
+- Sessions that only journaled, indexed, or repaired a *different day’s* Logseq page. Those belong to the day of the underlying work, not the maintenance date.
+- A second entry when the same target-day session outcome is already fully represented by a better primary source. Preserve the Computer session as a sub-block only when it adds material context.
+
+**Computer entry format:**
+```
+HH:MM — Outcome description ⚡ [Computer](https://app.devrev.ai/devrev/computer/dm?chatId=<DM_SUFFIX>&computer_session=<DM_SUFFIX>@<LOCAL_ISO_TIMESTAMP>)
+```
+
+### 3. DM conversations
 
 Use RecallChats with `start_date`/`end_date` for the target date. For each DM, call FetchObjectContext to get exact message timestamps from `discussions_on_the_object`. Convert UTC to local (see Timezone Conversion section).
 
-### 3. Granola meetings
+### 4. Granola meetings
 
 **Workspace ID:** Read from `/memories/user/granola-config.md`. Use it for `granola://` deep links.
 
@@ -498,16 +529,20 @@ HH:MM — [[Meeting]]: "Title" with [participants] #meeting ⚡ [notes](granola:
 
 Only journal meetings that actually happened (have a summary). Focus on Shlomi's contributions and commitments.
 
-### 4. Slack messages
+### 5. Slack messages
 
 **⚠️ Slack user ID:** Read from `/memories/user/slack-identity.md`. Open that file and use the ID stored there.
 
 **DO NOT use the bot/app ID** from the Slack tool description (the `Current logged in user's user_id` shown in the tool schema is a bot account, NOT Shlomi's personal account). Always read the ID from the memory file.
 
 ```
-SlackSearchPublicAndPrivate(query="from:<@SLACK_USER_ID> on:YYYY-MM-DD", include_context=true, limit=20)
-SlackSearchPublicAndPrivate(query="to:<@SLACK_USER_ID> on:YYYY-MM-DD", include_context=true, limit=20)
+SlackSearchPublicAndPrivate(query="from:<@SLACK_USER_ID> on:YYYY-MM-DD", include_context=true, limit=30, sort="timestamp", sort_dir="desc")
+SlackSearchPublicAndPrivate(query="to:<@SLACK_USER_ID> on:YYYY-MM-DD", include_context=true, limit=30, sort="timestamp", sort_dir="desc")
 ```
+
+**⚠️ PAGINATION (MANDATORY) — never stop at the first page.** Each search returns a capped page (~20) plus a `pagination_info` cursor (`For the next page of results use cursor <CURSOR>`). A single page does NOT cover a busy day. Loop: re-issue the SAME query with `cursor=<CURSOR>` until `pagination_info` says `End of results - No more pages available`. Stop early ONLY when results (sorted `timestamp` desc) drop below the day boundary, or — in delta mode — below `last_journaled` (every remaining message is older, so further pages are out of scope). Collect hits across ALL pages before thread-expanding.
+- A delta run can read only page 1 and miss a thread on the second results page. The 20-cap truncates silently — paginate.
+- Use `sort="timestamp", sort_dir="desc"` so the newest (most likely in-scope) messages come first and the watermark cutoff is a clean early-stop.
 
 **⚠️ Thread expansion (MANDATORY) — participation is enough to capture the whole thread.**
 
@@ -539,7 +574,7 @@ HH:MM — Brief summary ⚡ [Slack](https://devrev.slack.com/archives/CHANNEL_ID
   Channel: #channel-name. Context.
 ```
 
-### 5. DevRev objects (issues/tickets/conversations)
+### 6. DevRev objects (issues/tickets/conversations)
 
 ```sql
 -- Issues modified by Shlomi on target date
@@ -573,7 +608,7 @@ For each object, call FetchObjectContext to get comment threads. Summarize what 
 
 Actively look for open action items across all sources:
 
-- Claude Code: "TODO", "lets do this tomorrow", unfinished work
+- Claude Code and Codex: "TODO", "lets do this tomorrow", unfinished work (Shlomi-owned only)
 - Meetings: Action items **assigned to Shlomi only** (skip items with other names in parentheses)
 - DMs: Commitments ("I'll look into it", "will follow up")
 - Issues: Shlomi's commitments in comments
@@ -615,15 +650,7 @@ Two things make it real reasoning rather than a mad-lib:
 - ✅ Connected example: `Because [reframing the MongoDB goal with Amar to "one front door"](((uuidA))) needs to answer [Chris's demand for one business case with dollar values](((uuidB))) — and that only holds if it covers every IT request type, so we need the full request taxonomy.`
 - **Guards (don't over-link into noise):** only connect signals that GENUINELY bear on the todo — same thread of work, cause, or dependency. Each link must actually support what its phrase claims (same provenance discipline as everywhere else). Cap at the 2-4 signals that matter; don't dump every topically-adjacent block. A single strong signal beats three weak ones.
 
-- **The #1 failure to avoid:** several todos that share one origin block all getting the SAME stem ("Because [emerged from X](((uuid))) — ...") with only the tail swapped. If multiple todos come from one source, vary BOTH parts: each link phrase can highlight a different facet of the source activity, and each tail gives a distinct why. Connecting a second, distinct signal per todo is often the cleanest way to differentiate them.
-- **Test before writing:** "Does the link phrase summarize the activity (not just name a person/title)? Does the tail say something the todo title doesn't?" If either fails, rewrite.
-- ✅ Good (3 todos, one origin, distinct framing of both link + tail):
-  - `Because [reframing the MongoDB goal with Amar to "give every employee one front door"](((uuid))) — that promise only holds if it spans every IT request type, so we need the full request taxonomy, not just the MANA slice.`
-  - `Because [the Amar session reshaped the plan into a customer-framed "one front door" pitch](((uuid))) — validate that direction with Joe and Thomas, who own delivery detail, before escalating to [[Michael Stover]].`
-  - `Because [the reworked MongoDB plan now leads with a value/deflection story](((uuid))) — it needs a concrete proof point, so onboard Livs to test deflection.`
-- ❌ Bad (template-stamped — same stem, link anchored on a name/title): `Because [emerged from MongoDB plan work with Amar](((uuid))) — need IT taxonomy.` / `Because [emerged from MongoDB plan work with Amar](((uuid))) — onboard Livs.` / `Because [emerged from MongoDB plan work with Amar](((uuid))) — check with Joe.`
-
-**Rules:**
+- **Rules:**
 - Only Shlomi's items. Helping != owning.
 - If work was already done today, it's a journal entry, not a TODO.
 - Every TODO needs: SCHEDULED date, grounded block reference.
@@ -637,7 +664,7 @@ Before writing ANY TODO derived from meeting notes or DMs, check if a later acti
 Procedure:
 1. For each candidate TODO from meetings/DMs, extract the core action (e.g., "document duplicate-request bug in MD file").
 2. Scan ALL activity entries gathered from ALL sources (Claude Code, Slack, etc.) for the same day.
-3. If an activity entry's outcome description matches the TODO's intent (same topic + same action verb like "wrote", "documented", "created", "deployed", "sent"), the work is DONE — do NOT write a TODO.
+3. If a verified activity entry's outcome description matches the TODO's intent (same topic + same action verb like "wrote", "documented", "created", "deployed", "sent"), the work is DONE — do NOT write a TODO.
 4. When in doubt (activity is vaguely related but not clearly completing the TODO), write the TODO but add a note: "Possibly already done — see HH:MM entry."
 
 Example:
@@ -645,7 +672,7 @@ Example:
 - Activity at 12:01 says: "Documented duplicate-request bug spec in MongoDB repo [📄](...)"
 - Result: Do NOT create a TODO. The 12:01 entry IS the completion.
 
-Additionally, check if the TODO's origin and a later Claude Code entry share the SAME session file. If a meeting action item was discussed at 12:00 and the scanner shows activity in the same `.jsonl` at 12:01+ with a Write tool call — that's strong evidence the work was done immediately.
+Additionally, check if the TODO's origin and a later Claude Code or Codex entry share the SAME session file. If a meeting action item was discussed at 12:00 and the scanner shows activity in the same `.jsonl` at 12:01+ with a Write tool call — that's strong evidence the work was done immediately.
 
 **CRITICAL: API newline convention.** TODOs with SCHEDULED must use Python-internal pattern for real newlines:
 ```bash
@@ -679,8 +706,10 @@ print(result.stdout)
    - Query EVERY source — no exceptions, no skipping based on day-of-week.
    - **Delta mode filters:**
      - Claude Code scanner: `if local_dt > last_journaled` in Python filter
-     - Slack: `from:<@ID> after:YYYY-MM-DDTHH:MM` (where HH:MM comes from `last_journaled`)
+     - Codex scanner: `--date <TARGET_DATE> --after '<last_journaled ISO timestamp with offset>'`
+     - Slack: keep the SAME full-day `from:<@ID> on:YYYY-MM-DD` + `to:<@ID>` queries, sorted `timestamp` desc, then filter client-side — drop any message whose timestamp ≤ `last_journaled` (convert Slack `Message_ts` epoch / `Time:` field to local first). ⚠️ Do NOT use `after:YYYY-MM-DDTHH:MM` — Slack's `after:` is date-granular and ignores the time, so it returns nothing and the run silently misses everything after the watermark on the same day. (Bug hit on 2026-06-16: a delta run reported "no new Slack" while 5 evening threads existed.)
      - Granola: `ListMeetings(custom_start=today)` → compare UUIDs against Datalog results → only `GetMeetings` on new UUIDs
+     - Computer sessions: still query by the target day using `created_date OR modified_date`; then inspect full discussion context and retain only target-day turns after `last_journaled`. Never use NULL-prone `last_comment_date` as the filter.
      - DMs: filter by `modified_date > last_journaled`
      - DevRev objects: `modified_date > last_journaled` in SQL WHERE clause
    - **First run (no marker):** Gather the full day as normal.
@@ -692,7 +721,7 @@ print(result.stdout)
      - `on_journal_already` = `journal_fingerprints` from step 3
      - `truly_new` = gathered items whose fingerprint is in neither set
      - `already_captured` = everything else → discard silently
-   - **If nothing is truly new:** Tell user "Nothing new since last run." STOP.
+   - **If nothing is truly new:** On a first run for an empty day, preserve normal `last_journaled::` and `last_indexed::` properties at actual completion time, not a fabricated activity timestamp. On later runs retain markers. Tell user "Nothing new since last run." STOP.
 6. **Three-way decision for truly new items.**
    - For each item in `truly_new`, check if it's topically related to an existing entry (case 3):
      - Use targeted Datalog to fetch today's entries on the target entity page.
@@ -702,7 +731,7 @@ print(result.stdout)
 7. **Brief status** — one line: `Gathered: X new entries (Y discarded as already captured). Delta since HH:MM.`
 8. **Correlate across sources** — merge related new activity into single entries (existing lumping logic).
 9. **🚦 USER GATE — Show proposed groupings and WAIT for approval.**
-   - Present the lumped plan as a concise outline: section headings, entry summaries (one line each), and sub-blocks (indented). Include timestamps and source indicators (⚡, 📄🦀, Slack, etc.) so the user can see what feeds into what.
+   - Present the lumped plan as a concise outline: section headings, entry summaries (one line each), and sub-blocks (indented). Include timestamps and source indicators (⚡, 📄🦀, Codex, Slack, etc.) so the user can see what feeds into what.
    - For case 3 items, clearly indicate: "(adds to existing HH:MM entry on [[Page]])"
    - Ask: "Does this look right? Want to change groupings, add context, or adjust anything before I write it?"
    - **STOP HERE.** Do NOT proceed to step 10 until the user responds.
@@ -714,7 +743,7 @@ print(result.stdout)
 11. **Extract TODOs** — write to `## TODOs` section at end of journal page (see UUID verification below).
 12. **Update `last_journaled::`** — set to the timestamp of the LATEST activity entry written (not the current clock time).
 13. **Verify block references (MANDATORY)** — after writing TODOs, run UUID verification.
-13a. **Attribution audit (MANDATORY)** — re-read the page tree and confirm EVERY leaf activity/content block is either fingerprinted/marked (`⚡`, `[📄]`, `[🦀]`, or a source fingerprint) OR tagged `#manual-entry`. Any block that is neither is a skill error — a write that lost its marker, NOT a manual entry. Do not auto-tag it as manual. Surface each such block to the user (uuid + first line) and ask how to handle it. See Attribution audit below.
+13a. **Attribution audit (MANDATORY)** — re-read the page tree and confirm EVERY leaf activity/content block is either fingerprinted/marked (`⚡`, `[📄]`, `[🦀]`, `[Codex prompt]`, or a source fingerprint) OR tagged `#manual-entry`. Any block that is neither is a skill error — a write that lost its marker, NOT a manual entry. Do not auto-tag it as manual. Surface each such block to the user (uuid + first line) and ask how to handle it. See Attribution audit below.
 14. **Confirm** — brief summary: how many entries written, which project sections, any TODOs, and the attribution-audit result (clean, or N blocks flagged). 2-3 lines max.
 
 ### UUID verification (step 10)
@@ -792,7 +821,7 @@ After all writing is done, verify the invariant: every leaf activity/content blo
 1. Re-read the page tree with `getPageBlocksTree`.
 2. Walk leaf activity/content blocks. Skip page-property blocks (`last_journaled::` etc.) and pure section headings (`## ...`).
 3. For each block, classify:
-   - `automated` if `extract_fingerprint(content)` is non-None OR content contains `⚡`, `[📄]`, or `[🦀]`.
+   - `automated` if `extract_fingerprint(content)` is non-None OR content contains `⚡`, `[📄]`, `[🦀]`, or `[Codex prompt]`.
    - `manual` if content contains `#manual-entry`.
    - else → `UNATTRIBUTED` (error).
 
@@ -807,7 +836,7 @@ def walk(blocks):
         is_prop = '::' in first and not first.strip().startswith('-')
         is_leaf_activity = not is_heading and not is_prop and first.strip() != ''
         if is_leaf_activity:
-            automated = (extract_fingerprint(c) is not None) or any(m in c for m in ['⚡','[📄]','[🦀]'])
+            automated = (extract_fingerprint(c) is not None) or any(m in c for m in ['⚡','[📄]','[🦀]','[Codex prompt]'])
             manual = '#manual-entry' in c
             if not automated and not manual:
                 unattributed.append((b.get('uuid',''), first[:90]))
@@ -829,13 +858,6 @@ else:
 After gathering all data, **correlate and lump before writing anything.** One real-world activity = one journal entry with sub-blocks, regardless of how many sources or sessions it spans.
 
 **Principle:** Lump by INTENT — not by tool, not by project path, not by source. Ask: "what was Shlomi trying to accomplish?" That's the entry. Everything that served that goal is a sub-block.
-
-**Intent > tool.** Multiple tools/sessions serving the same goal = one entry. Examples:
-- Setting up a dev environment → iTerm2 + Zsh + FZF + Vivaldi are sub-blocks of ONE entry
-- Shipping a feature → design meeting + code sessions + deploy + Slack announcement = ONE entry
-- Investigating a bug → logs check + code read + fix + test = ONE entry
-
-**Different intents in the same path ≠ same entry.** If the same project folder has unrelated tasks (e.g., a utility install, a PR link feature, and a plugin setup), those are separate intents. Don't lump just because they share a directory.
 
 **How to lump:**
 
@@ -873,49 +895,6 @@ After gathering all data, **correlate and lump before writing anything.** One re
 - Different topics even if same tool (iTerm2 dark mode vs. iTerm2 crash investigation could be separate if they feel like distinct efforts — use judgment)
 - A quick one-off interaction that's unrelated to the surrounding work
 
-**Example — raw data points (9 items):**
-```
-- Claude Code 09:30: Updated API endpoint in service
-- Claude Code 09:45: Added error handling
-- Claude Code 10:15: Wrote tests for new endpoint
-- Meeting 10:30: Sprint standup
-- Slack 10:45: "deployed to staging" in #team channel
-- Claude Code 11:00: Fixed failing test
-- Claude Code 11:30: Deployed to production
-- Slack 14:00: Answered question in #support about unrelated bug
-- DM 14:30: Amar asked about Q3 planning doc
-```
-
-**Intent analysis:**
-- Items 1-3, 6-7: ONE intent → "ship the API endpoint" (code + test + deploy)
-- Item 4: part of the same day but standalone — sprint standup covers multiple topics
-- Item 5: relates to intent 1 — the deploy announcement
-- Item 8: standalone — different topic entirely
-- Item 9: standalone — different topic
-
-**After lumping → entries to write:**
-```
-## [[sda-solution]] #product
-  09:30 — Shipped new API endpoint: code, tests, staging, production [📄](...) [🦀](...)
-    09:30 — Updated API endpoint in service [📄](...) [🦀](...)
-    09:45 — Added error handling [📄](...) [🦀](...)
-    10:15 — Wrote tests [📄](...) [🦀](...)
-    10:45 — Deployed to staging ⚡ [Slack](permalink)
-    11:00 — Fixed failing test [📄](...) [🦀](...)
-    11:30 — Deployed to production [📄](...) [🦀](...)
-
-## [[DevRev]] #product
-  10:30 — Sprint standup #meeting ⚡ [notes](granola://...)
-
-## [[DevRev]] #product
-  14:00 — Answered support question about auth bug ⚡ [Slack](permalink)
-
-## [[DevRev]] #product
-  14:30 — Q3 planning doc discussion with Amar ⚡ [DM](url)
-```
-
-9 raw data points → 4 entries. The 7-item coding flow is ONE intent. The standup, support question, and planning chat are each independent intents.
-
 ### Date determination (MANDATORY FIRST STEP — BEFORE ANYTHING ELSE)
 
 **Step 1: Run `date` to get the current year and today's date.**
@@ -939,7 +918,7 @@ date '+%Y-%m-%d %A %Z'
 
 ### Timezone conversion (CRITICAL for non-Claude sources)
 
-Claude Code `.jsonl` files embed UTC offsets in timestamps — `dt.astimezone()` handles them correctly.
+Claude Code and Codex `.jsonl` files embed UTC offsets in timestamps — `dt.astimezone()` handles them correctly.
 
 **Granola, Slack, DevRev DMs, and DevRev issues return UTC timestamps.** These MUST be converted to the user's local timezone before extracting the `HH:MM` for journal entries. The local timezone is the system timezone (what `date +%Z` returns).
 
@@ -964,6 +943,7 @@ def utc_to_local(utc_string):
 | Source | Timestamp format | Conversion |
 |---|---|---|
 | Claude Code `.jsonl` | ISO 8601 with offset | `dt.astimezone()` — already has offset |
+| Codex rollout `.jsonl` | ISO 8601 UTC (`Z`) | Parse offset then `dt.astimezone()`; use message time, not file date |
 | Slack `message_ts` | Unix epoch float (e.g., `1781140947.608879`) | `datetime.fromtimestamp(float(ts))` — auto-local |
 | Slack `Time:` field | `2026-06-10 20:22:27 CDT` | Already local — parse directly |
 | Granola meeting `date` | `Jun 10, 2026 5:53 PM CDT` | Already local — parse directly |
