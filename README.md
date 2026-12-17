@@ -40,7 +40,7 @@ Idempotent macOS workstation configuration with symlink-managed dotfiles.
 
 Quit iTerm2 before running its module (or full setup), and run setup from another terminal. Open iTerm2 once first on a new Mac to create its profile. The module updates the first profile and merges saved global shortcuts while retaining unrelated preferences.
 
-The Computer journal skill includes Codex and Computer sessions alongside its other sources. The Codex launcher requires an installed Codex CLI; the bundled macOS URL handler targets Apple Silicon.
+The Computer journal skill includes Codex and Computer sessions alongside its other sources. The Codex launcher requires an installed Codex CLI; its macOS URL handler is compiled during setup and requires Xcode Command Line Tools (`xcode-select --install`).
 
 ## Structure
 
