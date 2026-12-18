@@ -33,9 +33,11 @@ From the repository root (also included by `./setup.sh`):
 ./modules/codex-at.sh
 ```
 
-The module compiles `src/main.swift` for the current Mac, installs the executable in `~/Applications/CodexAt.app`, and registers the URL handler. The compiled executable is not stored in Git.
+The module installs the scripts and bundled Apple Silicon app, then registers the URL handler. Install the Codex CLI separately. To rebuild the app from source on your Mac:
 
-Install Xcode Command Line Tools (`xcode-select --install`) before running the module. Install the Codex CLI separately. Re-run the module to rebuild the app after changing its Swift source.
+```bash
+swiftc dotfiles/codex-at.app/src/main.swift -o dotfiles/codex-at.app/Contents/MacOS/CodexAt -framework Cocoa
+```
 
 ## Test
 
