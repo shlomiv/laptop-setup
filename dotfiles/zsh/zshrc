@@ -144,3 +144,14 @@ export CLAUDE_DEFAULT_ANTHROPIC_SMALL_FAST_MODEL="us.anthropic.claude-opus-4-6-v
 # Claude Code Bedrock Model Configuration
 export CLAUDE_DEFAULT_ANTHROPIC_MODEL="us.anthropic.claude-opus-4-6-v1"
 export CLAUDE_DEFAULT_ANTHROPIC_SMALL_FAST_MODEL="us.anthropic.claude-opus-4-6-v1"
+
+# Arcus AI Gateway (added by vulcan installer)
+export CLAUDE_BACKEND=arcus
+unset CLAUDE_CODE_USE_BEDROCK
+export CLAUDE_DEFAULT_ANTHROPIC_MODEL="anthropic.claude-opus-4-8"
+export CLAUDE_DEFAULT_ANTHROPIC_SMALL_FAST_MODEL="anthropic.claude-haiku-4-5-20251001-v1:0"
+# End Arcus
+
+# Arcus direct alias (claude-aws/claws also auto-detect Arcus)
+alias claude-arcus='/Users/shlomi/.claude-arcus/start-claude-arcus.sh'
+alias claws='/Users/shlomi/.claude-aws/start-claude-aws.sh'

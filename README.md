@@ -17,9 +17,9 @@ Idempotent macOS workstation configuration with symlink-managed dotfiles.
 
 ## Design
 
-- **Symlinks** — config files live in this repo, symlinked to system paths. Edits anywhere are immediately git-tracked.
-- **Idempotent** — safe to re-run. Checks state before acting, skips if already configured, backs up existing files to `.bak`.
-- **Modular** — each tool is independent. Run one module or all.
+1. **Symlinks** — config files live in this repo, symlinked to system paths. Edits anywhere are immediately git-tracked.
+2. **Idempotent** — safe to re-run. Checks state before acting, skips if already configured, backs up existing files to `.bak`.
+3. **Modular** — each tool is independent. Run one module or all.
 
 ## Modules
 
@@ -28,12 +28,19 @@ Idempotent macOS workstation configuration with symlink-managed dotfiles.
 | `zsh` | Symlinks `.zshrc`, installs oh-my-zsh + plugins (fzf, z, zsh-autosuggestions) |
 | `karabiner` | Symlinks karabiner.json (word nav, caps→ctrl, vivaldi profiles, tab↔option, brightness→illumination) |
 | `amethyst` | Window manager keybindings via `defaults write` |
-| `iterm2` | Hex key mappings (word nav, line nav) + global Shift+Enter→newline |
+| `iterm2` | Saved profile/global key mappings, font, and unlimited scrollback |
 | `vivaldi` | Documents profile setup (switching handled by Karabiner) |
-| `macos-defaults` | Dock, Finder, keyboard repeat, trackpad, input sources |
+| `macos-defaults` | Dock (42px icons), Finder, keyboard repeat, trackpad, input sources |
 | `claude-code` | Symlinks settings.json, statusline, `/reminders` and `/journal` skills |
+| `claude-at` | Claude session launcher and `vclaude://` URL handler |
+| `codex-at` | Codex session launcher and `codex-at://` URL handler |
+| `devrev-computer` | Five Logseq skills plus the Codex journal scanner |
 | `logseq` | MCP wrapper, link-redirect server, LaunchAgent |
 | `devrev-pat` | Keychain-based token manager for CLI tools |
+
+Quit iTerm2 before running its module (or full setup), and run setup from another terminal. Open iTerm2 once first on a new Mac to create its profile. The module updates the first profile and merges saved global shortcuts while retaining unrelated preferences.
+
+The Computer journal skill includes Codex and Computer sessions alongside its other sources. The Codex launcher requires an installed Codex CLI; the bundled macOS URL handler targets Apple Silicon.
 
 ## Structure
 
@@ -46,6 +53,7 @@ Idempotent macOS workstation configuration with symlink-managed dotfiles.
 └── dotfiles/
     ├── bin/devrev-pat
     ├── claude-code/      # settings, statusline, skills
+    ├── iterm2/           # saved preferences and merge helper
     ├── karabiner/        # karabiner.json
     ├── logseq/           # mcp wrapper, link server, LaunchAgent plist
     └── zsh/zshrc
@@ -53,12 +61,12 @@ Idempotent macOS workstation configuration with symlink-managed dotfiles.
 
 ## Requirements
 
-- macOS (tested on Apple Silicon, Sequoia)
-- Homebrew (for app installs)
-- The tools themselves (Karabiner, Amethyst, iTerm2, Logseq, etc.)
+1. macOS (tested on Apple Silicon, Sequoia)
+2. Homebrew (for app installs)
+3. The tools themselves (Karabiner, Amethyst, iTerm2, Logseq, etc.)
 
 ## Notes
 
-- No secrets in this repo — tokens live in macOS Keychain, referenced by label only
-- `devrev-pat` is a generic keychain token manager (add/get/rotate/remove)
-- Logseq link server bridges `http://localhost:12316` → `logseq://` for clickable links in web UIs
+1. No secrets in this repo — tokens live in macOS Keychain, referenced by label only
+2. `devrev-pat` is a generic keychain token manager (add/get/rotate/remove)
+3. Logseq link server bridges `http://localhost:12316` → `logseq://` for clickable links in web UIs

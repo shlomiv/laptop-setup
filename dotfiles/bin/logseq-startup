@@ -1,0 +1,27 @@
+#!/bin/bash
+#
+# Launch Logseq and wait for its HTTP API server to become available.
+# The API is auto-started by custom.js in the graph directory.
+#
+
+LOGSEQ_API_URL="${LOGSEQ_API_URL:-http://localhost:12315}"
+MAX_WAIT=45  # seconds
+
+# Launch Logseq if not already running
+if ! pgrep -x "Logseq" > /dev/null 2>&1; then
+    open -a "Logseq"
+fi
+
+# Wait for the API server to respond
+elapsed=0
+while [ $elapsed -lt $MAX_WAIT ]; do
+    if curl -s -o /dev/null --max-time 2 "$LOGSEQ_API_URL/api" 2>/dev/null; then
+        echo "$(date): Logseq API is ready on $LOGSEQ_API_URL"
+        exit 0
+    fi
+    sleep 3
+    elapsed=$((elapsed + 3))
+done
+
+echo "$(date): Warning - Logseq API did not respond within ${MAX_WAIT}s." >&2
+exit 1

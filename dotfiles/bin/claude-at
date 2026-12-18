@@ -63,8 +63,22 @@ fi
 SESSION_ID="$(cat "$BOOTSTRAP_MARKER")"
 SESSION_FILE="$PROJECT_DIR/${SESSION_ID}.jsonl"
 
+# Recover if an interrupted launch left only the bootstrap backup.
+if [[ ! -f "$SESSION_FILE" && -f "$SESSION_FILE.bootstrap" ]]; then
+    mv "$SESSION_FILE.bootstrap" "$SESSION_FILE"
+fi
+
 # Backup bootstrap session, overwrite with truncated content
 cp "$SESSION_FILE" "$SESSION_FILE.bootstrap"
+restore_bootstrap() {
+    if [[ -f "$SESSION_FILE.bootstrap" ]]; then
+        mv "$SESSION_FILE.bootstrap" "$SESSION_FILE"
+        echo "Restored. Ready for next use."
+    fi
+}
+trap restore_bootstrap EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 ORIG_ID="$(basename "$FILE" .jsonl)"
 head -n "$LINE" "$FILE" | sed "s/$ORIG_ID/$SESSION_ID/g" > "$SESSION_FILE"
@@ -74,7 +88,3 @@ echo "---"
 
 cd "$WORK_DIR"
 claude --continue --name "🦀 claude-at ${URL_NAME:-L${LINE}}"
-
-# Restore bootstrap for next use
-mv "$SESSION_FILE.bootstrap" "$SESSION_FILE"
-echo "Restored. Ready for next use."
